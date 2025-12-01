@@ -1,0 +1,29 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+env/
+.devenv/
+de-lr1-env/
+
+# Docker volumes and data directories
+.volumes/
+minio_data/
+
+# Environment variables / secrets
+.env
+
+# Logs
+*.log
+
+
+# Editor-specific
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
