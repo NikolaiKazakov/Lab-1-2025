@@ -6,14 +6,15 @@ from datetime import datetime, timedelta, date
 from prefect import flow, task, get_run_logger
 from minio import Minio
 from clickhouse_connect import get_client
+from prefect.task_runners import ThreadPoolTaskRunner
 
 # Конфигурация
-MINIO_ENDPOINT = "localhost:9010"
+MINIO_ENDPOINT = "127.0.0.1:9010"
 MINIO_ACCESS_KEY = "minioadmin"
 MINIO_SECRET_KEY = "minioadmin"
 BUCKET_NAME = "raw-weather-data"
 
-CH_HOST = "localhost"
+CH_HOST = "127.0.0.1"
 CH_PORT = 8123
 CH_USER = "default"
 CH_PASSWORD = "" # По умолчанию пустой
@@ -85,7 +86,6 @@ def get_weather_tomorrow():
     if not isinstance(data_list, list):
         data_list = [data_list]
 
-    # Добавляем имя города в сырые данные для удобства
     for i, item in enumerate(data_list):
         item['city_name'] = cities[i]['name']
 
@@ -94,21 +94,19 @@ def get_weather_tomorrow():
 
 # LOAD
 @task(name="Загрузка сырых данных в MinIO")
-def save_weather_source(data: list):
+def save_weather_source(raw_data_list: list):
     logger = get_run_logger()
     client = Minio(MINIO_ENDPOINT, access_key=MINIO_ACCESS_KEY, secret_key=MINIO_SECRET_KEY, secure=False)
     
     if not client.bucket_exists(BUCKET_NAME):
         client.make_bucket(BUCKET_NAME)
 
-    # Сохраняем отдельный JSON для каждого города
     today_str = date.today().isoformat()
     
-    for item in data:
+    for item in raw_data_list:
         city = item['city_name']
         object_name = f"{today_str}/{city}.json"
         
-        # Конвертируем dict в bytes
         json_bytes = json.dumps(item, ensure_ascii=False).encode('utf-8')
         data_stream = io.BytesIO(json_bytes)
         
@@ -119,30 +117,58 @@ def save_weather_source(data: list):
 
 # TRANSFORM
 @task(name="Аггрегация дневных данных")
-def agregate_daily(df: pd.DataFrame):
-    # Добавляем колонку даты для группировки
-    df['date'] = df['timestamp'].dt.date
+def agregate_daily(raw_data_list: list):
+    logger = get_run_logger()
     
-    # Агрегация
+    all_rows = []
+    tomorrow = date.today() + timedelta(days=1)
+    tomorrow_str = tomorrow.isoformat()
+
+    for item in raw_data_list:
+        city = item['city_name']
+        hourly = item['hourly']
+        times = hourly['time']
+        for i, t_str in enumerate(times):
+            if t_str.startswith(tomorrow_str):
+                row = {
+                    'city': city,
+                    'timestamp': datetime.fromisoformat(t_str),
+                    'temperature': hourly['temperature_2m'][i],
+                    'precipitation': hourly['precipitation'][i],
+                    'wind_speed': hourly['wind_speed_10m'][i]
+                }
+                all_rows.append(row)
+    
+    df = pd.DataFrame(all_rows)
+    if df.empty:
+        return pd.DataFrame()
+
+    df['date'] = df['timestamp'].dt.date
     daily_df = df.groupby(['city', 'date']).agg(
         temp_min=('temperature', 'min'),
         temp_max=('temperature', 'max'),
         temp_avg=('temperature', 'mean'),
         precip_total=('precipitation', 'sum'),
-        max_wind=('wind_speed', 'max') # Для уведомлений, но в БД weather_daily писать не просили (хотя полезно)
+        max_wind=('wind_speed', 'max')
     ).reset_index()
     
+    logger.info(f"Дневная агрегация готова: {len(daily_df)} строк")
     return daily_df
 
 # LOAD
 @task(name="Загрузка в таблицу weather_daily")
 def load_weather_daily(daily_df: pd.DataFrame):
     logger = get_run_logger()
-    client = get_clickhouse_client()
+    if daily_df.empty: return
 
-    daily_to_load = daily_df[['city', 'date', 'temp_min', 'temp_max', 'temp_avg', 'precip_total']]
-    client.insert_df('weather_daily', daily_to_load)
-    logger.info(f"Вставлено {len(daily_to_load)} строк в weather_daily")
+    try:
+        client = get_clickhouse_client()
+        daily_to_load = daily_df[['city', 'date', 'temp_min', 'temp_max', 'temp_avg', 'precip_total']]
+        client.insert_df('weather_daily', daily_to_load)
+        logger.info(f"Вставлено {len(daily_to_load)} строк в weather_daily")
+    except Exception as e:
+        logger.error(f"CRITICAL ERROR ClickHouse Daily: {e}")
+        raise 
 
 # LOAD
 @task(name="Отправка уведомления в TelegramBot")
@@ -205,7 +231,7 @@ def normalize_hourly(raw_data_list: list):
         times = hourly['time']
         
         for i, t_str in enumerate(times):
-            # t_str example: "2023-10-25T00:00"
+   
             if t_str.startswith(tomorrow_str):
                 row = {
                     'city': city,
@@ -225,38 +251,39 @@ def normalize_hourly(raw_data_list: list):
 @task(name="Загрузка в таблицу weather_hourly")
 def load_weather_hourly(hourly_df: pd.DataFrame):
     logger = get_run_logger()
-    client = get_clickhouse_client()
-    
-    client.insert_df('weather_hourly', hourly_df[['city', 'timestamp', 'temperature', 'precipitation', 'wind_speed', 'wind_direction']])
-    logger.info(f"Вставлено {len(hourly_df)} строк в weather_hourly")
+    if hourly_df.empty: return
+    try:
+        client = get_clickhouse_client()
+        client.insert_df('weather_hourly', hourly_df[['city', 'timestamp', 'temperature', 'precipitation', 'wind_speed', 'wind_direction']])
+        logger.info(f"Вставлено {len(hourly_df)} строк в weather_hourly")
+    except Exception as e:
+        logger.error(f"ClickHouse Hourly Error: {e}")
+        raise
 
-@flow(name="Weather ETL")
+@flow(
+    name="Weather ETL", 
+)
 def weather_etl():
-    # 1. Прогноз на завтра
+    # Прогноз на завтра
     raw_data = get_weather_tomorrow()
     
-    # Загрузка сырых данных в MinIO
+    # Сохранить JSON в MinIO
     save_weather_source(raw_data)
 
-    # Нормализация почасовых значений
-    hourly_df = normalize_hourly(raw_data)
+    # Нормализация почасовых значений и загрузка в таблицу weather_hourly
+    future_hourly = normalize_hourly(raw_data)
+    load_weather_hourly(future_hourly)
 
-    # Загрузка в таблицу weather_hourly
-    load_weather_hourly(hourly_df)
-
-    # Аггрегация дневных данных
-    daily_df = agregate_daily(hourly_df)
+    # Агрегация дневных данных
+    future_daily = agregate_daily(raw_data)
     
-    # Загрузка в таблицу weather_daily
-    load_weather_daily(daily_df)
-
-    # Отправка уведомления в TelegramBot
-    send_message(daily_df)
-
-
-    
+    # Загрузка в таблицу weather_daily и отправка уведомления в Telegram Bot
+    load_weather_daily(future_daily)
+    send_message(future_daily)
 
 
 if __name__ == "__main__":
     init_db()
-    weather_etl()
+    weather_etl.serve(
+        name="test-weather-job",
+    )
